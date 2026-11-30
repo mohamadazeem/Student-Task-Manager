@@ -15,19 +15,25 @@ pipeline {
     }
 
     environment {
-        REGISTRY = 'ghcr.io'
-        FRONTEND_IMAGE = 'ghcr.io/mohamadazeem/student-task-frontend:latest'
-        BACKEND_IMAGE = 'ghcr.io/mohamadazeem/student-task-backend:latest'
+        DOCKERHUB_USER = 'azeem1235'
+
+        FRONTEND_IMAGE = 'azeem1235/student-task-frontend:latest'
+        BACKEND_IMAGE = 'azeem1235/student-task-backend:latest'
+
         DEPLOY_ENV = '/home/user/.config/student-task-manager/deploy.env'
     }
 
     stages {
+
+        // 1. Checkout source code from GitHub
 
         stage('Checkout') {
             steps {
                 checkout scm
             }
         }
+
+        // 2. Check deployment configuration
 
         stage('Check Configuration') {
             steps {
@@ -36,6 +42,7 @@ pipeline {
                         returnStdout: true,
                         script: '''
                             set -eu
+
                             docker inspect student-task-postgres \
                               --format '{{ index .Config.Labels "com.docker.compose.project" }}'
                         '''
@@ -43,8 +50,11 @@ pipeline {
 
                     if (!env.COMPOSE_PROJECT_NAME ||
                         env.COMPOSE_PROJECT_NAME == '<no value>') {
+
                         error('Existing PostgreSQL Compose project not found.')
                     }
+
+                    echo "Existing Compose project: ${env.COMPOSE_PROJECT_NAME}"
                 }
 
                 sh '''
@@ -55,10 +65,14 @@ pipeline {
                     ln -sfn "$DEPLOY_ENV" backend/.env
 
                     docker compose \
-                      --env-file "$DEPLOY_ENV" config --quiet
+                      -p "$COMPOSE_PROJECT_NAME" \
+                      --env-file "$DEPLOY_ENV" \
+                      config --quiet
                 '''
             }
         }
+
+        // 3. Run backend automated tests
 
         stage('Backend Tests') {
             steps {
@@ -75,75 +89,120 @@ pipeline {
             }
         }
 
+        // 4. Build frontend and backend Docker images
+
         stage('Build Docker Images') {
             steps {
                 sh '''
                     set -eu
 
-                    docker build -t "$FRONTEND_IMAGE" ./frontend
-                    docker build -t "$BACKEND_IMAGE" ./backend
+                    docker build \
+                      -t "$FRONTEND_IMAGE" \
+                      ./frontend
+
+                    docker build \
+                      -t "$BACKEND_IMAGE" \
+                      ./backend
                 '''
             }
         }
 
-        stage('Push Images to GHCR') {
+        // 5. Push images to Docker Hub
+
+        stage('Push Images to Docker Hub') {
             steps {
                 withCredentials([
                     usernamePassword(
-                        credentialsId: 'ghcr-creds',
-                        usernameVariable: 'GHCR_USER',
-                        passwordVariable: 'GHCR_TOKEN'
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_TOKEN'
                     )
                 ]) {
                     sh '''
                         set -eu
                         set +x
 
-                        echo "$GHCR_TOKEN" | docker login ghcr.io \
-                          -u "$GHCR_USER" --password-stdin
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        echo "$DH_TOKEN" | docker login \
+                          -u "$DH_USER" \
+                          --password-stdin
+
+                        echo "Pushing frontend image..."
 
                         docker push "$FRONTEND_IMAGE"
+
+                        echo "Pushing backend image..."
+
                         docker push "$BACKEND_IMAGE"
+
+                        echo "Both images pushed successfully."
                     '''
                 }
             }
         }
 
-        stage('Deploy Application') {
+        // 6. CD - Pull images from Docker Hub
+
+        stage('CD - Pull Images') {
             steps {
                 withCredentials([
                     usernamePassword(
-                        credentialsId: 'ghcr-creds',
-                        usernameVariable: 'GHCR_USER',
-                        passwordVariable: 'GHCR_TOKEN'
+                        credentialsId: 'dockerhub-creds',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_TOKEN'
                     )
                 ]) {
                     sh '''
                         set -eu
                         set +x
 
-                        echo "$GHCR_TOKEN" | docker login ghcr.io \
-                          -u "$GHCR_USER" --password-stdin
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        echo "$DH_TOKEN" | docker login \
+                          -u "$DH_USER" \
+                          --password-stdin
 
                         docker compose \
+                          -p "$COMPOSE_PROJECT_NAME" \
                           --env-file "$DEPLOY_ENV" \
                           pull frontend backend
 
-                        docker compose \
-                          --env-file "$DEPLOY_ENV" \
-                          up -d --no-build --wait --wait-timeout 120 \
-                          postgres backend frontend
-
-                        docker logout ghcr.io
+                        echo "Docker Hub images pulled successfully."
                     '''
                 }
             }
         }
+
+        // 7. CD - Deploy application
+
+        stage('CD - Deploy Application') {
+            steps {
+                sh '''
+                    set -eu
+
+                    docker compose \
+                      -p "$COMPOSE_PROJECT_NAME" \
+                      --env-file "$DEPLOY_ENV" \
+                      up -d \
+                      --no-build \
+                      --wait \
+                      --wait-timeout 120 \
+                      postgres backend frontend pgadmin
+
+                    echo "Application deployment completed."
+                '''
+            }
+        }
+
+        // 8. Verify application health
 
         stage('Application Health Check') {
             steps {
                 sh '''
                     set -eu
+
+                    echo "Checking frontend and backend..."
 
                     for attempt in $(seq 1 30); do
 
@@ -151,19 +210,27 @@ pipeline {
                           http://localhost:3000/ > /dev/null; then
 
                             status=$(curl -s --max-time 5 \
-                              -o /dev/null -w '%{http_code}' \
+                              -o /dev/null \
+                              -w '%{http_code}' \
                               http://localhost:3000/api/tasks || true)
 
                             if [ "$status" = "401" ]; then
-                                echo "Application checks passed."
+
+                                echo "Frontend is responding."
+                                echo "Backend API is responding."
+                                echo "Application health check passed."
+
                                 exit 0
                             fi
                         fi
+
+                        echo "Waiting for application... Attempt $attempt"
 
                         sleep 2
                     done
 
                     echo "Application health check failed."
+
                     exit 1
                 '''
             }
@@ -171,12 +238,27 @@ pipeline {
     }
 
     post {
+
         success {
-            echo 'Student Task Manager deployed successfully!'
+            echo '''
+                ==========================================
+                STUDENT TASK MANAGER CI/CD SUCCESSFUL!
+                ==========================================
+                Frontend and backend images pushed to Docker Hub.
+                Application deployed successfully.
+                Health check passed.
+                ==========================================
+            '''
         }
 
         failure {
-            echo 'Pipeline failed. Check Jenkins Console Output.'
+            echo '''
+                ==========================================
+                STUDENT TASK MANAGER CI/CD FAILED!
+                ==========================================
+                Please check the Jenkins Console Output.
+                ==========================================
+            '''
         }
     }
 }
