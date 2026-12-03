@@ -30,7 +30,7 @@ resource "azurerm_linux_virtual_machine" "main" {
     version   = "latest"
   }
 
-  custom_data = filebase64("${path.module}/cloud-init.yaml")
+  custom_data = base64encode(replace(replace(file("${path.module}/cloud-init.yaml"), "\r\n", "\n"), "\n", "\r\n"))
 
   tags = {
     Project     = var.project_name

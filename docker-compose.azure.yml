@@ -1,0 +1,9 @@
+services:
+  backend:
+    ports: !reset []
+
+  postgres:
+    ports: !reset []
+
+  pgadmin:
+    ports: !reset []
